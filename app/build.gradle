@@ -1,0 +1,12 @@
+plugins { id 'com.android.application' version '8.5.2' }
+android {
+    namespace 'app.gymtracker'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'app.gymtracker'
+        minSdk 26
+        targetSdk 34
+        versionCode 2
+        versionName '1.1'
+    }
+}
