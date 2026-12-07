@@ -41,8 +41,8 @@ public final class MainActivity extends Activity {
     private static final DateTimeFormatter MONTH = DateTimeFormatter.ofPattern("MMMM yyyy");
     private Store store;
     private Store.Workout draft;
-    private final Map<LocalDate, List<Store.Set>> sheetRows = new LinkedHashMap<>();
-    private long expandedExercise;
+    private Store.Workout trainingWorkout;
+    private Store.Set trainingSet, editTarget;
     private LocalDate diaryDay = LocalDate.now();
     private LinearLayout shell, content;
     private ScrollView scroll;
@@ -55,22 +55,21 @@ public final class MainActivity extends Activity {
     private final java.util.concurrent.ExecutorService updateWorker =
             java.util.concurrent.Executors.newSingleThreadExecutor();
     private android.content.SharedPreferences preferences;
-    private int background, surface, ink, muted, blue, onBlue, line, gold, field, green;
+    private int background, surface, ink, muted, blue, onBlue, line, gold, field;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         boolean dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
-        background = dark ? 0xff111113 : 0xfff4f4f6;
-        surface = dark ? 0xff202023 : 0xffffffff;
+        background = dark ? 0xff181526 : 0xfff6f3ff;
+        surface = dark ? 0xff251f36 : 0xffffffff;
         ink = dark ? 0xfff6f6fc : 0xff1c1c24;
         muted = dark ? 0xffb9b9c8 : 0xff565666;
-        blue = dark ? 0xff9dc8ff : 0xff0058b8;
-        onBlue = dark ? 0xff102033 : 0xffffffff;
+        blue = dark ? 0xffcbb6ff : 0xff5935cf;
+        onBlue = dark ? 0xff241746 : 0xffffffff;
         line = dark ? 0xff42424d : 0xffdedee7;
         gold = dark ? 0xffffd174 : 0xff815400;
-        field = dark ? 0xff2d2d32 : 0xfff0f2f5;
-        green = dark ? 0xff8bd6a5 : 0xff23683c;
+        field = dark ? 0xff392e51 : 0xffeee7ff;
         if (dark) setTheme(android.R.style.Theme_Material_NoActionBar);
         getWindow().setStatusBarColor(background);
         getWindow().setNavigationBarColor(background);
@@ -79,16 +78,18 @@ public final class MainActivity extends Activity {
         store = new Store(this);
         preferences = getSharedPreferences("local", MODE_PRIVATE);
         if (state != null && state.containsKey("diaryDay")) diaryDay = LocalDate.parse(state.getString("diaryDay"));
-        if (state != null) {
-            expandedExercise = state.getLong("expandedExercise");
-            ArrayList<String> sheets = state.getStringArrayList("sheetRows");
-            if (sheets != null) for (String sheet : sheets) {
-                try {
-                    Store.Workout restored = WorkoutFiles.decode(new org.json.JSONObject(sheet), true);
-                    sheetRows.put(restored.date, restored.sets);
-                } catch (org.json.JSONException | RuntimeException invalid) {
-                    // Skip an invalid saved screen state.
-                }
+        if (state != null && state.containsKey("trainingExercise")) {
+            long id = state.getLong("trainingWorkout");
+            trainingWorkout = id == 0 ? new Store.Workout() : store.workout(id);
+            if (trainingWorkout != null) {
+                trainingWorkout.date = diaryDay;
+                trainingSet = new Store.Set(state.getLong("trainingExercise"), state.getString("trainingName"));
+                trainingSet.weight = state.getString("trainingWeight", "");
+                trainingSet.reps = state.getString("trainingReps", "");
+                int editing = state.getInt("trainingEdit", -1);
+                if (editing >= 0 && editing < trainingWorkout.sets.size()) editTarget = trainingWorkout.sets.get(editing);
+                trainingPage(0);
+                return;
             }
         }
         if (state != null && state.getBoolean("settings")) settings();
@@ -104,17 +105,14 @@ public final class MainActivity extends Activity {
         state.putBoolean("editor", draft != null);
         state.putBoolean("settings", showingSettings);
         state.putString("diaryDay", diaryDay.toString());
-        state.putLong("expandedExercise", expandedExercise);
-        ArrayList<String> sheets = new ArrayList<>();
-        for (Map.Entry<LocalDate, List<Store.Set>> entry : sheetRows.entrySet()) {
-            if (entry.getValue().isEmpty()) continue;
-            Store.Workout sheet = new Store.Workout();
-            sheet.date = entry.getKey();
-            sheet.sets.addAll(entry.getValue());
-            try { sheets.add(WorkoutFiles.encode(sheet).toString()); }
-            catch (org.json.JSONException invalid) { message("Could not keep unlogged rows."); }
+        if (trainingWorkout != null) {
+            state.putLong("trainingWorkout", trainingWorkout.id);
+            state.putLong("trainingExercise", trainingSet.exercise);
+            state.putString("trainingName", trainingSet.name);
+            state.putString("trainingWeight", trainingSet.weight);
+            state.putString("trainingReps", trainingSet.reps);
+            state.putInt("trainingEdit", trainingWorkout.sets.indexOf(editTarget));
         }
-        state.putStringArrayList("sheetRows", sheets);
     }
 
     @Override protected void onPause() { persistDraft(); super.onPause(); }
@@ -219,7 +217,7 @@ public final class MainActivity extends Activity {
         LinearLayout tabs = row();
         tabs.setPadding(dp(12), dp(5), dp(12), dp(6));
         tabs.setBackgroundColor(surface);
-        share(tabs, tab("Sheet", !showingProgress && !showingSettings, this::history));
+        share(tabs, tab("Log", !showingProgress && !showingSettings, this::history));
         share(tabs, tab("Progress", showingProgress, this::progress));
         share(tabs, tab("Settings", showingSettings, this::settings));
         shell.addView(tabs);
@@ -233,215 +231,303 @@ public final class MainActivity extends Activity {
 
     private void history() {
         draft = null;
+        trainingWorkout = null;
         showingProgress = false;
         showingSettings = false;
-        boolean today = diaryDay.equals(LocalDate.now());
-        screen(today ? "Today’s sheet" : "Workout sheet");
-        LinearLayout dateBar = row();
-        TextView date = text(diaryDay.format(DATE), 15, muted, false);
-        share(dateBar, date);
-        dateBar.addView(plainButton("Calendar", this::pickDiaryDay));
-        if (!today) dateBar.addView(plainButton("Today", () -> openDay(LocalDate.now())));
-        add(content, dateBar);
+        LocalDate today = LocalDate.now();
+        boolean isToday = diaryDay.equals(today);
+        screen(isToday ? "Today" : diaryDay.format(DATE));
+        LinearLayout dates = row();
+        dates.addView(plainButton("‹", () -> openDay(diaryDay.minusDays(1))));
+        share(dates, plainButton(diaryDay.format(DATE) + "  ·  Calendar", this::pickDiaryDay));
+        Button next = plainButton("›", () -> openDay(diaryDay.plusDays(1)));
+        next.setEnabled(!isToday);
+        dates.addView(next);
+        dates.getChildAt(0).setContentDescription("Previous day");
+        next.setContentDescription("Next day");
+        add(content, dates);
+        if (!isToday) add(content, plainButton("Go to today", () -> openDay(today)));
 
         List<Store.Workout> sessions = store.workouts();
-        Store.Workout current = new Store.Workout();
-        current.date = diaryDay;
-        for (Store.Workout item : sessions) {
-            if (item.date.equals(diaryDay)) { current = store.workout(item.id); break; }
+        Store.Workout active = new Store.Workout();
+        active.date = diaryDay;
+        for (Store.Workout summary : sessions) {
+            if (summary.date.equals(diaryDay)) { active = store.workout(summary.id); break; }
         }
-        final Store.Workout workout = current;
-        Map<Long, List<Store.Set>> logged = groupSets(workout);
-        List<Store.Set> pending = sheetRows.computeIfAbsent(diaryDay, day -> new ArrayList<>());
-        Map<Long, List<Store.Set>> unlogged = new LinkedHashMap<>();
-        for (Store.Set set : pending) unlogged.computeIfAbsent(set.exercise, id -> new ArrayList<>()).add(set);
-        java.util.Set<Long> exercises = new java.util.LinkedHashSet<>(logged.keySet());
-        exercises.addAll(unlogged.keySet());
-        Store.Workout unfinished = storedDraft();
-        boolean editing = unfinished != null && workout.id != 0 && unfinished.id == workout.id;
-
-        if (exercises.isEmpty()) {
+        Store.Workout current = active;
+        add(content, button("+ Add exercise", true, () -> chooseExercise(true, set -> beginTraining(current, set))));
+        if (active.sets.isEmpty()) {
             LinearLayout empty = card();
             add(empty, text("No sets logged", 20, ink, true));
-            add(empty, text("Choose the exercises you’re doing today.", 15, muted, false));
+            add(empty, text("Choose an exercise to record your first set.", 15, muted, false));
             add(content, empty);
-        } else {
-            if (!workout.sets.isEmpty()) add(content, text(workout.sets.size()
-                    + (workout.sets.size() == 1 ? " set" : " sets") + " saved on this device", 13, muted, false));
-            for (long id : exercises) {
-                List<Store.Set> saved = logged.getOrDefault(id, java.util.Collections.emptyList());
-                List<Store.Set> waiting = unlogged.getOrDefault(id, java.util.Collections.emptyList());
-                String name = saved.isEmpty() ? waiting.get(0).name : saved.get(0).name;
-                sheetExercise(workout, id, name, saved, waiting, pending, editing);
-            }
         }
-        add(content, button("+ Add exercises", true, () -> openSheetPicker(exercises, selected -> {
-            pending.addAll(selected);
-            expandedExercise = selected.get(0).exercise;
-            history();
-        })));
-        if (unfinished != null) add(content, plainButton("Resume unfinished workout", this::resumeDraft));
-        if (workout.id != 0) add(content, plainButton("Workout details", () -> details(workout.id)));
-        for (Store.Workout item : sessions) {
-            if (item.date.equals(diaryDay) && item.id != workout.id) {
-                String label = item.title.isEmpty() ? "Earlier workout that day" : item.title;
-                add(content, plainButton(label, () -> details(item.id)));
+        for (Store.Workout summary : sessions) {
+            if (!summary.date.equals(diaryDay)) continue;
+            Store.Workout workout = summary.id == current.id ? current : store.workout(summary.id);
+            if (!workout.title.isEmpty()) add(content, text(workout.title, 17, ink, true));
+            for (List<Store.Set> sets : groupSets(workout).values()) {
+                Store.Set first = sets.get(0);
+                LinearLayout group = card();
+                Button open = plainButton(first.name + "  ›", () -> beginTraining(workout, first));
+                open.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                open.setTextColor(ink);
+                open.setTextSize(19);
+                group.addView(open);
+                long best = previousBest(workout, first.exercise);
+                boolean hasPrevious = best >= 0;
+                for (Store.Set set : sets) {
+                    add(group, setSummary(set, RecordRules.isRecord(hasPrevious, best, set.grams())));
+                    best = Math.max(best, set.grams());
+                }
+                add(content, group);
             }
+            add(content, plainButton("Workout details", () -> details(workout.id)));
         }
-        java.util.Set<LocalDate> recent = new java.util.LinkedHashSet<>();
-        for (Store.Workout item : sessions) {
-            if (item.date.equals(diaryDay) || !recent.add(item.date)) continue;
-            if (recent.size() == 1) add(content, text("Recent training days", 16, ink, true));
-            add(content, plainButton(item.date.format(DATE), () -> openDay(item.date)));
-            if (recent.size() == 3) break;
+        if (storedDraft() != null) add(content, plainButton("Resume unfinished edit", this::resumeDraft));
+        else if (isToday) for (Store.Workout summary : sessions) {
+            if (!summary.date.isBefore(today)) continue;
+            add(content, plainButton("Repeat previous workout", () -> repeat(summary.id)));
+            break;
         }
         nav();
     }
 
-    private void sheetExercise(Store.Workout workout, long id, String name, List<Store.Set> saved,
-            List<Store.Set> waiting, List<Store.Set> pending, boolean editing) {
-        LinearLayout group = card();
-        LinearLayout heading = row();
-        Button title = plainButton(name + (expandedExercise == id ? "  ⌃" : "  ⌄"), () -> {
-            expandedExercise = expandedExercise == id ? 0 : id;
-            refreshSheet();
-        });
-        title.setTextColor(ink);
-        title.setTextSize(19);
-        title.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        share(heading, title);
-        heading.addView(text(saved.size() + " logged", 12, muted, false));
-        add(group, heading);
-        if (expandedExercise != id) {
-            if (!saved.isEmpty()) {
-                Store.Set last = saved.get(saved.size() - 1);
-                add(group, text(last.weight + " kg × " + last.reps, 14, muted, false));
-            }
-            add(content, group);
+    private void beginTraining(Store.Workout workout, Store.Set selected) {
+        Store.Workout pending = storedDraft();
+        if (pending != null && workout.id != 0 && pending.id == workout.id) {
+            new AlertDialog.Builder(this).setTitle("Unfinished edit")
+                .setMessage("Finish the existing edit to keep its changes and your new sets together.")
+                .setNegativeButton("Cancel", null).setPositiveButton("Resume edit", (dialog, which) -> resumeDraft()).show();
             return;
         }
+        trainingWorkout = workout;
+        trainingSet = new Store.Set(selected.exercise, selected.name);
+        for (Store.Entry entry : store.entries(selected.exercise)) {
+            if (entry.id == workout.id || earlierWorkout(entry, workout)) {
+                trainingSet.weight = Store.kg(entry.grams);
+                trainingSet.reps = Integer.toString(entry.reps);
+            }
+        }
+        editTarget = null;
+        trainingPage(0);
+    }
 
-        List<Store.Entry> previous = new ArrayList<>();
-        long best = -1;
-        for (Store.Entry entry : store.entries(id)) {
-            if (!earlierWorkout(entry, workout)) continue;
-            best = Math.max(best, entry.grams);
-            if (!previous.isEmpty() && previous.get(0).id != entry.id) previous.clear();
-            previous.add(entry);
+    private void trainingPage(int page) {
+        showingProgress = false;
+        showingSettings = false;
+        if (page == 2) { selectExercise(trainingSet.exercise); progress(); return; }
+        screen(trainingSet.name);
+        trainingHeader(page);
+        if (page == 1) { showTrainingHistory(); return; }
+
+        Store.Entry last = null;
+        for (Store.Entry entry : store.entries(trainingSet.exercise)) {
+            if (earlierWorkout(entry, trainingWorkout)) last = entry;
         }
-        LinearLayout labels = row();
-        for (String label : new String[]{"Set", "Last", "kg", "Reps", "Log"}) {
-            sheetCell(labels, text(label, 12, muted, true), label.equals("Last") ? 1.5f : 1f);
-        }
-        group.addView(labels);
-        boolean hasPrevious = best >= 0;
-        int number = 0;
-        for (Store.Set set : saved) {
-            LinearLayout line = row();
-            boolean record = RecordRules.isRecord(hasPrevious, best, set.grams());
-            best = Math.max(best, set.grams());
-            int index = number++;
-            sheetCell(line, text(Integer.toString(number), 13, muted, false), 1f);
-            sheetCell(line, priorSet(previous, index), 1.5f);
-            sheetCell(line, text(set.weight, 15, ink, true), 1f);
-            sheetCell(line, text(set.reps, 15, ink, true), 1f);
-            TextView status = text(record ? "🏆" : "✓", 17, record ? gold : green, true);
-            status.setContentDescription(record ? "Saved, personal record" : "Saved");
-            sheetCell(line, status, 1f);
-            line.setMinimumHeight(dp(44));
-            group.addView(line);
-        }
-        for (Store.Set set : waiting) {
-            LinearLayout line = row();
-            int index = number++;
-            sheetCell(line, text(Integer.toString(number), 13, muted, false), 1f);
-            sheetCell(line, priorSet(previous, index), 1.5f);
-            EditText weight = sheetInput(set.weight, "Weight in kg for set " + number, true, value -> set.weight = value);
-            EditText reps = sheetInput(set.reps, "Reps for set " + number, false, value -> set.reps = value);
-            sheetCell(line, weight, 1f);
-            sheetCell(line, reps, 1f);
-            Button check = plainButton("□", () -> logSheetSet(workout, set, pending, editing));
-            check.setTextSize(23);
-            check.setContentDescription("Log " + name + " set " + number);
-            sheetCell(line, check, 1f);
-            group.addView(line);
-        }
+        if (last != null) add(content, text("Last session · " + lift(last) + " · " + last.date.format(DATE), 14, muted, false));
+        LinearLayout form = card();
+        add(form, stepper(true));
+        add(form, stepper(false));
         LinearLayout actions = row();
-        Button addSet = plainButton("+ Set", () -> {
-            pending.add(new Store.Set(id, name));
-            refreshSheet();
-        });
-        share(actions, addSet);
-        share(actions, plainButton("History", () -> { selectExercise(id); progress(); }));
-        group.addView(actions);
-        add(content, group);
-    }
+        share(actions, plainButton(editTarget == null ? "Clear" : "Cancel edit", () -> {
+            editTarget = null;
+            trainingSet.weight = "";
+            trainingSet.reps = "";
+            trainingPage(0);
+        }));
+        share(actions, button(editTarget == null ? "Save set" : "Update set", true, this::saveTrainingSet));
+        add(form, actions);
+        if (editTarget != null) add(form, plainButton("Delete set", this::confirmDeleteTrainingSet));
+        add(content, form);
 
-    private TextView priorSet(List<Store.Entry> previous, int index) {
-        String label = "—";
-        if (index < previous.size()) {
-            Store.Entry entry = previous.get(index);
-            label = Store.kg(entry.grams) + "×" + entry.reps;
+        List<Store.Set> saved = groupSets(trainingWorkout).getOrDefault(trainingSet.exercise, java.util.Collections.emptyList());
+        if (!saved.isEmpty()) {
+            LinearLayout sets = card();
+            add(sets, text("Saved sets", 17, ink, true));
+            long best = previousBest(trainingWorkout, trainingSet.exercise);
+            boolean hasPrevious = best >= 0;
+            for (Store.Set set : saved) {
+                boolean record = RecordRules.isRecord(hasPrevious, best, set.grams());
+                Button entry = plainButton(set.weight + " kg × " + set.reps + (record ? "   🏆" : "") + "   ›", () -> {
+                    editTarget = set;
+                    trainingSet.weight = set.weight;
+                    trainingSet.reps = set.reps;
+                    trainingPage(0);
+                });
+                entry.setTextColor(record ? gold : ink);
+                entry.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                add(sets, entry);
+                best = Math.max(best, set.grams());
+            }
+            add(content, sets);
         }
-        return text(label, 12, muted, false);
+        add(content, plainButton("Rest timer", this::restTimer));
     }
 
-    private void sheetCell(LinearLayout row, TextView view, float weight) {
-        view.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(0, -2, weight);
-        cell.setMargins(dp(2), dp(2), dp(2), dp(2));
-        row.addView(view, cell);
+    private void trainingHeader(int active) {
+        LinearLayout toolbar = row();
+        share(toolbar, plainButton("‹ Daily log", this::history));
+        share(toolbar, plainButton("Switch exercise", () -> chooseExercise(true, set -> beginTraining(trainingWorkout, set))));
+        add(content, toolbar);
+        LinearLayout segments = row();
+        segments.setBackground(rounded(field, 14));
+        String[] names = {"Log set", "History", "Chart"};
+        for (int index = 0; index < names.length; index++) {
+            int page = index;
+            Button segment = button(names[index], index == active, () -> trainingPage(page));
+            segment.setSelected(index == active);
+            share(segments, segment);
+        }
+        add(content, segments);
     }
 
-    private EditText sheetInput(String value, String label, boolean decimal, Consumer<String> changed) {
-        int type = InputType.TYPE_CLASS_NUMBER | (decimal ? InputType.TYPE_NUMBER_FLAG_DECIMAL : 0);
-        EditText valueField = input(value, "—", type, decimal ? 9 : 5, changed);
-        valueField.setContentDescription(label);
-        valueField.setPadding(dp(3), dp(8), dp(3), dp(8));
-        valueField.setTextSize(16);
-        valueField.setMinHeight(dp(48));
-        valueField.setBackground(rounded(field, 9));
-        valueField.setBackgroundTintList(null);
-        return valueField;
+    private LinearLayout stepper(boolean weight) {
+        String title = weight ? "Weight (kg)" : "Reps";
+        LinearLayout group = column();
+        add(group, text(title, 13, muted, true));
+        LinearLayout controls = row();
+        EditText fieldView = input(weight ? trainingSet.weight : trainingSet.reps, title,
+                InputType.TYPE_CLASS_NUMBER | (weight ? InputType.TYPE_NUMBER_FLAG_DECIMAL : 0),
+                weight ? 9 : 5, value -> { if (weight) trainingSet.weight = value; else trainingSet.reps = value; });
+        fieldView.setGravity(Gravity.CENTER);
+        fieldView.setTextSize(24);
+        Button minus = plainButton("−", () -> adjustSet(fieldView, weight, -1));
+        minus.setContentDescription("Decrease " + title);
+        controls.addView(minus, new LinearLayout.LayoutParams(dp(48), -2));
+        share(controls, fieldView);
+        Button plus = plainButton("+", () -> adjustSet(fieldView, weight, 1));
+        plus.setContentDescription("Increase " + title);
+        controls.addView(plus, new LinearLayout.LayoutParams(dp(48), -2));
+        group.addView(controls);
+        return group;
     }
 
-    private void logSheetSet(Store.Workout workout, Store.Set set, List<Store.Set> pending, boolean editing) {
-        if (editing) { message("Finish the existing workout edit before logging more sets."); return; }
+    private void adjustSet(EditText fieldView, boolean weight, int direction) {
+        long current;
+        try { current = weight ? trainingSet.grams() : trainingSet.repetitions(); }
+        catch (IllegalArgumentException | ArithmeticException invalid) { current = 0; }
+        if (weight) {
+            long grams = Math.max(0, Math.min(999999000L, current + direction * 2500L));
+            fieldView.setText(Store.kg(grams));
+        } else fieldView.setText(Long.toString(Math.max(1, Math.min(99999, current + direction))));
+    }
+
+    private void saveTrainingSet() {
         long grams;
         int reps;
         try {
-            grams = set.grams();
-            reps = set.repetitions();
+            grams = trainingSet.grams();
+            reps = trainingSet.repetitions();
             if (grams < 0 || reps < 1) throw new NumberFormatException();
         } catch (IllegalArgumentException | ArithmeticException invalid) {
             message("Enter a weight in kg and at least 1 rep.");
             return;
         }
-        Store.Set completed = new Store.Set(set.exercise, set.name);
-        completed.weight = Store.kg(grams);
-        completed.reps = Integer.toString(reps);
-        workout.sets.add(completed);
-        try { store.save(workout); }
+        Store.Set saved = new Store.Set(trainingSet.exercise, trainingSet.name);
+        saved.weight = Store.kg(grams);
+        saved.reps = Integer.toString(reps);
+        int position = editTarget == null ? trainingWorkout.sets.size() : trainingWorkout.sets.indexOf(editTarget);
+        if (editTarget == null) trainingWorkout.sets.add(saved);
+        else trainingWorkout.sets.set(position, saved);
+        try { store.save(trainingWorkout); }
         catch (android.database.SQLException failure) {
-            workout.sets.remove(completed);
+            if (editTarget == null) trainingWorkout.sets.remove(position);
+            else trainingWorkout.sets.set(position, editTarget);
             message("Could not save this set. Your entries are still here.");
             return;
         }
-        pending.remove(set);
+        editTarget = null;
+        trainingSet.weight = saved.weight;
+        trainingSet.reps = saved.reps;
         ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(shell.getWindowToken(), 0);
-        refreshSheet();
+        message("Set saved");
+        trainingPage(0);
     }
 
-    private void refreshSheet() {
-        int offset = scroll.getScrollY();
-        history();
-        ScrollView target = scroll;
-        target.post(() -> target.scrollTo(0, offset));
+    private void confirmDeleteTrainingSet() {
+        new AlertDialog.Builder(this).setTitle("Delete this set?")
+            .setMessage("This removes the selected set from your workout history.")
+            .setNegativeButton("Cancel", null).setPositiveButton("Delete", (dialog, which) -> {
+                int position = trainingWorkout.sets.indexOf(editTarget);
+                if (position < 0) return;
+                Store.Set removed = trainingWorkout.sets.remove(position);
+                try {
+                    if (trainingWorkout.sets.isEmpty()) {
+                        store.delete(trainingWorkout.id);
+                        trainingWorkout.id = 0;
+                    } else store.save(trainingWorkout);
+                } catch (android.database.SQLException failure) {
+                    trainingWorkout.sets.add(position, removed);
+                    message("Could not delete the set.");
+                    return;
+                }
+                editTarget = null;
+                trainingPage(0);
+            }).show();
+    }
+
+    private void showTrainingHistory() {
+        List<Store.Entry> entries = store.entries(trainingSet.exercise);
+        LinearLayout session = null;
+        long id = -1;
+        for (int index = entries.size() - 1; index >= 0; index--) {
+            Store.Entry entry = entries.get(index);
+            if (!earlierWorkout(entry, trainingWorkout)) continue;
+            if (entry.id != id) {
+                session = card();
+                add(session, text(entry.date.format(DATE), 16, ink, true));
+                add(content, session);
+                id = entry.id;
+            }
+            add(session, plainButton(lift(entry) + "  ·  Use values", () -> {
+                editTarget = null;
+                trainingSet.weight = Store.kg(entry.grams);
+                trainingSet.reps = Integer.toString(entry.reps);
+                trainingPage(0);
+            }));
+        }
+        if (session == null) add(content, text("Previous sessions will appear here after you log this lift.", 15, muted, false));
+    }
+
+    private long previousBest(Store.Workout workout, long exerciseId) {
+        long best = -1;
+        for (Store.Entry entry : store.entries(exerciseId)) {
+            if (earlierWorkout(entry, workout)) best = Math.max(best, entry.grams);
+        }
+        return best;
+    }
+
+    private LinearLayout setSummary(Store.Set set, boolean record) {
+        LinearLayout line = row();
+        share(line, text(set.weight + " kg", 15, ink, true));
+        share(line, text(set.reps + " reps", 14, muted, false));
+        if (record) line.addView(text("🏆", 17, gold, true));
+        return line;
+    }
+
+    private void restTimer() {
+        new AlertDialog.Builder(this).setTitle("Rest timer").setItems(
+            new String[]{"60 seconds", "90 seconds", "120 seconds"}, (dialog, choice) -> {
+                TextView time = text("", 28, ink, true);
+                time.setGravity(Gravity.CENTER);
+                AlertDialog countdown = new AlertDialog.Builder(this).setTitle("Rest timer")
+                    .setView(time).setNegativeButton("Close", null).create();
+                android.os.CountDownTimer timer = new android.os.CountDownTimer((60 + 30L * choice) * 1000, 250) {
+                    @Override public void onTick(long remaining) {
+                        long seconds = (remaining + 999) / 1000;
+                        time.setText(String.format(java.util.Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60));
+                    }
+                    @Override public void onFinish() { time.setText("Rest complete"); }
+                };
+                countdown.setOnDismissListener(ignored -> timer.cancel());
+                countdown.show();
+                timer.start();
+            }).show();
     }
 
     private void openDay(LocalDate date) {
         diaryDay = date;
-        expandedExercise = 0;
         history();
     }
 
@@ -687,72 +773,12 @@ public final class MainActivity extends Activity {
     private void message(String label) { Toast.makeText(this, label, Toast.LENGTH_LONG).show(); }
     private void confirmBack() { persistDraft(); history(); }
     @Override public void onBackPressed() {
-        if (draft != null && showingProgress) editor();
+        if (trainingWorkout != null && showingProgress) trainingPage(0);
+        else if (trainingWorkout != null) history();
+        else if (draft != null && showingProgress) editor();
         else if (draft != null) confirmBack();
-        else if (showingProgress || showingSettings || ("details".equals(shell.getTag()) || "sheetPicker".equals(shell.getTag()))) history();
+        else if (showingProgress || showingSettings || "details".equals(shell.getTag())) history();
         else super.onBackPressed();
-    }
-
-    private void openSheetPicker(java.util.Set<Long> excluded, Consumer<List<Store.Set>> picked) {
-        screen("Add exercises");
-        shell.setTag("sheetPicker");
-        Button back = plainButton("‹ Today’s sheet", this::history);
-        back.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        add(content, back);
-
-        Map<Long, Store.Set> selected = new LinkedHashMap<>();
-        LinearLayout rows = card();
-        Button confirm = button("Add exercises", true, () -> {
-            if (!selected.isEmpty()) picked.accept(new ArrayList<>(selected.values()));
-        });
-        confirm.setEnabled(false);
-        Runnable updateCount = () -> {
-            int count = selected.size();
-            confirm.setEnabled(count > 0);
-            confirm.setText(count == 0 ? "Add exercises" : "Add " + count + (count == 1 ? " exercise" : " exercises"));
-            confirm.setAlpha(count == 0 ? 0.55f : 1f);
-        };
-        Consumer<String> filter = query -> {
-            rows.removeAllViews();
-            String needle = query.trim().toLowerCase(java.util.Locale.ROOT);
-            for (Store.Set set : store.exercises()) {
-                if (excluded.contains(set.exercise) || !set.name.toLowerCase(java.util.Locale.ROOT).contains(needle)) continue;
-                android.widget.CheckBox choice = new android.widget.CheckBox(this);
-                choice.setText(set.name);
-                choice.setTextColor(ink);
-                choice.setTextSize(16);
-                choice.setMinHeight(dp(48));
-                choice.setButtonTintList(ColorStateList.valueOf(blue));
-                choice.setChecked(selected.containsKey(set.exercise));
-                choice.setOnCheckedChangeListener((view, checked) -> {
-                    if (checked) selected.put(set.exercise, set); else selected.remove(set.exercise);
-                    updateCount.run();
-                });
-                rows.addView(choice);
-            }
-            if (rows.getChildCount() == 0) add(rows, text("No matching exercises", 15, muted, false));
-        };
-        EditText search = input("", "Search exercises", InputType.TYPE_CLASS_TEXT, 60, filter);
-        search.setBackground(rounded(field, 11));
-        search.setBackgroundTintList(null);
-        search.setPadding(dp(14), dp(10), dp(14), dp(10));
-        search.setMinHeight(dp(48));
-        add(content, search);
-        add(content, rows);
-        add(content, plainButton("+ Create exercise", () -> createExercise(set -> {
-            if (excluded.contains(set.exercise)) { message("This exercise is already on the sheet."); return; }
-            selected.put(set.exercise, set);
-            search.setText("");
-            filter.accept("");
-            updateCount.run();
-        })));
-        LinearLayout footer = column();
-        footer.setPadding(dp(20), dp(8), dp(20), dp(5));
-        footer.setBackgroundColor(surface);
-        add(footer, confirm);
-        shell.addView(footer);
-        filter.accept("");
-        updateCount.run();
     }
 
     private void chooseMultiple(java.util.Set<Long> excluded, Consumer<List<Store.Set>> picked) {
@@ -861,8 +887,9 @@ public final class MainActivity extends Activity {
     private void progress() {
         showingProgress = true;
         showingSettings = false;
-        screen("Progress");
-        if (draft != null) add(content, button("‹ Back to workout", false, this::editor));
+        screen(trainingWorkout == null ? "Progress" : trainingSet.name);
+        if (trainingWorkout != null) trainingHeader(2);
+        else if (draft != null) add(content, button("‹ Back to workout", false, this::editor));
         List<Store.Set> exercises = store.exercises();
         if (exercise == 0) {
             Store.Set initial = exercises.get(0);
@@ -874,7 +901,7 @@ public final class MainActivity extends Activity {
         }
         String name = "";
         for (Store.Set item : exercises) if (item.exercise == exercise) name = item.name;
-        add(content, button(name + "  ▾", false, () -> chooseExercise(false, set -> {
+        if (trainingWorkout == null) add(content, button(name + "  ▾", false, () -> chooseExercise(false, set -> {
             selectExercise(set.exercise);
             progress();
         })));
@@ -959,7 +986,7 @@ public final class MainActivity extends Activity {
             }));
         }
         add(content, calendar);
-        if (draft == null) nav();
+        if (draft == null && trainingWorkout == null) nav();
     }
     private void selectExercise(long id) {
         exercise = id;
@@ -1108,9 +1135,7 @@ public final class MainActivity extends Activity {
                     try (java.io.InputStream stream = getContentResolver().openInputStream(file)) {
                         store.restore(new org.json.JSONObject(WorkoutFiles.read(stream, 16 * 1024 * 1024)));
                         clearDraft();
-                        sheetRows.clear();
-                        expandedExercise = 0;
-                        exercise = 0;
+                                        exercise = 0;
                         message("Backup restored.");
                         history();
                     } catch (Exception failure) { message("Could not restore this backup. Your data is unchanged."); }
