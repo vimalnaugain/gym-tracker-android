@@ -40,7 +40,10 @@ public final class MainActivity extends Activity {
     private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("d MMM yyyy");
     private static final DateTimeFormatter MONTH = DateTimeFormatter.ofPattern("MMMM yyyy");
     private Store store;
-    private Store.Workout draft;
+    private Store.Workout draft, quickWorkout;
+    private Store.Set quickExercise;
+    private LocalDate diaryDay = LocalDate.now();
+    private String quickWeight, quickReps;
     private LinearLayout shell, content;
     private ScrollView scroll;
     private long exercise;
@@ -73,7 +76,17 @@ public final class MainActivity extends Activity {
                 View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         store = new Store(this);
         preferences = getSharedPreferences("local", MODE_PRIVATE);
-        if (state != null && state.getBoolean("settings")) settings();
+        if (state != null && state.containsKey("diaryDay")) diaryDay = LocalDate.parse(state.getString("diaryDay"));
+        if (state != null && state.getBoolean("quick")) {
+            long id = state.getLong("quickWorkout");
+            quickWorkout = id == 0 ? new Store.Workout() : store.workout(id);
+            if (quickWorkout == null) { history(); return; }
+            quickWorkout.date = diaryDay;
+            quickExercise = new Store.Set(state.getLong("quickExercise"), state.getString("quickName"));
+            quickWeight = state.getString("quickWeight", "");
+            quickReps = state.getString("quickReps", "");
+            quickLog();
+        } else if (state != null && state.getBoolean("settings")) settings();
         else if (state != null && state.getBoolean("editor") && storedDraft() != null) {
             draft = storedDraft();
             editor();
@@ -85,6 +98,15 @@ public final class MainActivity extends Activity {
         persistDraft();
         state.putBoolean("editor", draft != null);
         state.putBoolean("settings", showingSettings);
+        state.putString("diaryDay", diaryDay.toString());
+        if (quickWorkout != null) {
+            state.putBoolean("quick", true);
+            state.putLong("quickWorkout", quickWorkout.id);
+            state.putLong("quickExercise", quickExercise.exercise);
+            state.putString("quickName", quickExercise.name);
+            state.putString("quickWeight", quickWeight);
+            state.putString("quickReps", quickReps);
+        }
     }
 
     @Override protected void onPause() { persistDraft(); super.onPause(); }
@@ -180,44 +202,212 @@ public final class MainActivity extends Activity {
         LinearLayout tabs = row();
         tabs.setPadding(dp(12), dp(5), dp(12), dp(6));
         tabs.setBackgroundColor(surface);
-        share(tabs, button("Workouts", !showingProgress && !showingSettings, this::history));
+        share(tabs, button("Daily log", !showingProgress && !showingSettings, this::history));
         share(tabs, button("Progress", showingProgress, this::progress));
         share(tabs, button("Settings", showingSettings, this::settings));
         shell.addView(tabs);
     }
     private void history() {
         draft = null;
+        quickWorkout = null;
         showingProgress = false;
         showingSettings = false;
-        screen("Workouts");
-        Store.Workout savedDraft = storedDraft();
+        boolean today = diaryDay.equals(LocalDate.now());
+        screen(today ? "Today" : diaryDay.format(DATE));
+        if (today) add(content, text(diaryDay.format(DATE), 15, muted, false));
+        LinearLayout dates = row();
+        share(dates, button("‹ Day", false, () -> openDay(diaryDay.minusDays(1))));
+        share(dates, button("Calendar", false, this::pickDiaryDay));
+        Button next = button("Day ›", false, () -> openDay(diaryDay.plusDays(1)));
+        next.setEnabled(!today);
+        share(dates, next);
+        add(content, dates);
+        if (!today) add(content, button("Go to today", false, () -> openDay(LocalDate.now())));
+
         List<Store.Workout> workouts = store.workouts();
-        if (savedDraft != null) {
-            add(content, button("Continue draft", true, () -> { draft = storedDraft(); if (draft != null) editor(); }));
-            add(content, button("Discard draft", false, () -> new AlertDialog.Builder(this)
-                .setMessage("Discard this unfinished workout?")
-                .setNegativeButton("Cancel", null).setPositiveButton("Discard", (dialog, which) -> {
-                    clearDraft();
-                    history();
-                }).show()));
-        } else {
-            add(content, button("+ Start workout", true, () -> { draft = new Store.Workout(); editor(); }));
-            if (!workouts.isEmpty()) add(content, button("Repeat last workout", false, () -> repeat(workouts.get(0).id)));
+        Store.Workout latest = null;
+        for (Store.Workout item : workouts) {
+            if (item.date.equals(diaryDay)) { latest = item; break; }
         }
-        add(content, text("Workout history", 18, ink, true));
-        if (workouts.isEmpty()) add(content, text("Your saved workouts will appear here.", 15, muted, false));
-        for (Store.Workout summary : workouts) {
-            String name = summary.title.isEmpty() ? "Workout" : summary.title;
-            add(content, button(name + "  ·  " + summary.date.format(DATE), false, () -> details(summary.id)));
+        Store.Workout active = latest == null ? new Store.Workout() : store.workout(latest.id);
+        active.date = diaryDay;
+        add(content, button("+ Add exercise", true, () -> openExercisePicker(active)));
+        if (latest == null) add(content, text("No sets logged for this day.", 15, muted, false));
+        for (Store.Workout item : workouts) {
+            if (!item.date.equals(diaryDay)) continue;
+            Store.Workout workout = item.id == active.id ? active : store.workout(item.id);
+            LinearLayout session = card();
+            if (!workout.title.isEmpty()) add(session, text(workout.title, 18, ink, true));
+            for (List<Store.Set> sets : groupSets(workout).values()) {
+                Store.Set first = sets.get(0);
+                Store.Set last = sets.get(sets.size() - 1);
+                add(session, button(first.name + "  ›\n" + sets.size() + (sets.size() == 1 ? " set" : " sets")
+                        + " · " + last.weight + " kg × " + last.reps, false, () -> openQuick(workout, first)));
+            }
+            add(session, button("Workout details", false, () -> details(workout.id)));
+            add(content, session);
         }
+
+        Store.Workout savedDraft = storedDraft();
+        if (savedDraft != null) add(content, button("Resume unfinished workout", false, this::resumeDraft));
+        else if (today) for (Store.Workout item : workouts) {
+            if (!item.date.isBefore(diaryDay)) continue;
+            add(content, button("Repeat previous workout", false, () -> repeat(item.id)));
+            break;
+        }
+        LinearLayout recent = card();
+        java.util.Set<LocalDate> included = new java.util.LinkedHashSet<>();
+        for (Store.Workout item : workouts) {
+            if (item.date.equals(diaryDay) || !included.add(item.date)) continue;
+            if (included.size() == 1) add(recent, text("Recent training days", 17, ink, true));
+            add(recent, button(item.date.format(DATE), false, () -> openDay(item.date)));
+            if (included.size() == 3) break;
+        }
+        if (!included.isEmpty()) add(content, recent);
         nav();
+    }
+
+    private void openDay(LocalDate date) {
+        diaryDay = date;
+        history();
+    }
+
+    private void pickDiaryDay() {
+        DatePickerDialog picker = new DatePickerDialog(this,
+                (view, year, monthIndex, day) -> openDay(LocalDate.of(year, monthIndex + 1, day)),
+                diaryDay.getYear(), diaryDay.getMonthValue() - 1, diaryDay.getDayOfMonth());
+        picker.getDatePicker().setMaxDate(System.currentTimeMillis());
+        picker.show();
+    }
+
+    private Map<Long, List<Store.Set>> groupSets(Store.Workout workout) {
+        Map<Long, List<Store.Set>> groups = new LinkedHashMap<>();
+        for (Store.Set set : workout.sets) groups.computeIfAbsent(set.exercise, key -> new ArrayList<>()).add(set);
+        return groups;
+    }
+
+    private void resumeDraft() {
+        quickWorkout = null;
+        draft = storedDraft();
+        if (draft != null) editor();
+    }
+
+    private void openExercisePicker(Store.Workout workout) {
+        chooseExercise(true, set -> openQuick(workout, set));
+    }
+
+    private void openQuick(Store.Workout workout, Store.Set exerciseChoice) {
+        Store.Workout pending = storedDraft();
+        if (workout.id != 0 && pending != null && pending.id == workout.id) {
+            new AlertDialog.Builder(this).setTitle("Unfinished edit")
+                .setMessage("Finish editing this workout before logging more sets to it.")
+                .setNegativeButton("Cancel", null).setPositiveButton("Resume edit", (dialog, which) -> resumeDraft()).show();
+            return;
+        }
+        quickWorkout = workout;
+        quickExercise = exerciseChoice;
+        quickWeight = "";
+        quickReps = "";
+        List<Store.Entry> entries = store.entries(exerciseChoice.exercise);
+        for (Store.Entry entry : entries) {
+            if (entry.id == workout.id || earlierWorkout(entry, workout)) {
+                quickWeight = Store.kg(entry.grams);
+                quickReps = Integer.toString(entry.reps);
+            }
+        }
+        // A subsequent set for the same exercise defaults to the last set in this workout.
+        for (Store.Set set : workout.sets) {
+            if (set.exercise == exerciseChoice.exercise) {
+                quickWeight = set.weight;
+                quickReps = set.reps;
+            }
+        }
+        quickLog();
+    }
+
+    private void quickLog() {
+        showingProgress = false;
+        showingSettings = false;
+        screen(quickExercise.name);
+        add(content, button("‹ " + (diaryDay.equals(LocalDate.now()) ? "Today" : diaryDay.format(DATE)),
+                false, this::history));
+
+        List<Store.Entry> entries = store.entries(quickExercise.exercise);
+        Store.Entry previous = null;
+        long best = -1;
+        for (Store.Entry entry : entries) {
+            if (earlierWorkout(entry, quickWorkout)) {
+                best = Math.max(best, entry.grams);
+                previous = previous == null || previous.id != entry.id ? entry : Store.heavier(previous, entry);
+            }
+        }
+        LinearLayout form = card();
+        if (previous != null) add(form, text("Last time · " + lift(previous) + " · " + previous.date.format(DATE), 14, muted, false));
+        LinearLayout labels = row();
+        share(labels, text("Weight (kg)", 13, muted, true));
+        share(labels, text("Reps", 13, muted, true));
+        add(form, labels);
+        LinearLayout numbers = row();
+        share(numbers, input(quickWeight, "kg", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL,
+                9, value -> quickWeight = value));
+        share(numbers, input(quickReps, "Reps", InputType.TYPE_CLASS_NUMBER, 5, value -> quickReps = value));
+        add(form, numbers);
+        add(form, button("Log set", true, this::logSet));
+        add(content, form);
+
+        List<Store.Set> logged = groupSets(quickWorkout).getOrDefault(quickExercise.exercise, java.util.Collections.emptyList());
+        if (!logged.isEmpty()) {
+            LinearLayout sets = card();
+            add(sets, text("Logged sets", 17, ink, true));
+            boolean hasPrevious = best >= 0;
+            for (int index = 0; index < logged.size(); index++) {
+                Store.Set set = logged.get(index);
+                long weight = set.grams();
+                boolean record = RecordRules.isRecord(hasPrevious, best, weight);
+                add(sets, text((index + 1) + ".  " + set.weight + " kg × " + set.reps
+                        + (record ? "   🏆 Personal record" : ""), 15, record ? gold : ink, record));
+                best = Math.max(best, weight);
+            }
+            add(content, sets);
+        }
+        add(content, button("Exercise history & progress", false, () -> {
+            selectExercise(quickExercise.exercise);
+            progress();
+        }));
+        add(content, button("+ Add another exercise", false, () -> openExercisePicker(quickWorkout)));
+    }
+
+    private void logSet() {
+        Store.Set set = new Store.Set(quickExercise.exercise, quickExercise.name);
+        set.weight = quickWeight.trim();
+        set.reps = quickReps.trim();
+        try {
+            if (set.grams() < 0 || set.repetitions() < 1) throw new NumberFormatException();
+        } catch (IllegalArgumentException | ArithmeticException invalid) {
+            message("Enter a weight in kg and at least 1 rep.");
+            return;
+        }
+        quickWorkout.sets.add(set);
+        try { store.save(quickWorkout); }
+        catch (android.database.SQLException failure) {
+            quickWorkout.sets.remove(set);
+            message("Could not log this set. Your entries are still here.");
+            return;
+        }
+        ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(shell.getWindowToken(), 0);
+        quickWeight = Store.kg(set.grams());
+        set.weight = quickWeight;
+        quickReps = Integer.toString(set.repetitions());
+        set.reps = quickReps;
+        message("Set logged");
+        quickLog();
     }
     private void details(long id) {
         Store.Workout workout = store.workout(id);
         if (workout == null) { history(); return; }
         screen(workout.title.isEmpty() ? "Workout" : workout.title);
         shell.setTag("details");
-        add(content, button("‹ Workouts", false, this::history));
+        add(content, button("‹ Daily log", false, this::history));
         add(content, text(workout.date.format(DATE), 15, muted, false));
         Map<Long, List<Store.Set>> groups = new LinkedHashMap<>();
         for (Store.Set set : workout.sets) groups.computeIfAbsent(set.exercise, key -> new ArrayList<>()).add(set);
@@ -292,7 +482,12 @@ public final class MainActivity extends Activity {
         screen(draft.id == 0 ? "Log workout" : "Edit workout");
         LinearLayout top = row();
         share(top, button("‹ Workouts", false, this::confirmBack));
-        share(top, text("Draft saved locally", 12, muted, false));
+        share(top, button("Discard draft", false, () -> new AlertDialog.Builder(this)
+            .setMessage("Discard these unsaved workout changes?")
+            .setNegativeButton("Cancel", null).setPositiveButton("Discard", (dialog, which) -> {
+                clearDraft();
+                history();
+            }).show()));
         add(content, top);
         add(content, input(draft.title, "Workout name (optional)", InputType.TYPE_CLASS_TEXT, 60, value -> { draft.title = value; persistDraft(); }));
         LocalDate date = draft.date;
@@ -427,7 +622,9 @@ public final class MainActivity extends Activity {
     private void message(String label) { Toast.makeText(this, label, Toast.LENGTH_LONG).show(); }
     private void confirmBack() { persistDraft(); history(); }
     @Override public void onBackPressed() {
-        if (draft != null && showingProgress) editor();
+        if (quickWorkout != null && showingProgress) quickLog();
+        else if (quickWorkout != null) history();
+        else if (draft != null && showingProgress) editor();
         else if (draft != null) confirmBack();
         else if (showingProgress || showingSettings || "details".equals(shell.getTag())) history();
         else super.onBackPressed();
@@ -539,7 +736,8 @@ public final class MainActivity extends Activity {
         showingProgress = true;
         showingSettings = false;
         screen("Progress");
-        if (draft != null) add(content, button("‹ Back to workout", false, this::editor));
+        if (quickWorkout != null) add(content, button("‹ Back to logging", false, this::quickLog));
+        else if (draft != null) add(content, button("‹ Back to workout", false, this::editor));
         List<Store.Set> exercises = store.exercises();
         if (exercise == 0) {
             Store.Set initial = exercises.get(0);
@@ -636,7 +834,7 @@ public final class MainActivity extends Activity {
             }));
         }
         add(content, calendar);
-        if (draft == null) nav();
+        if (draft == null && quickWorkout == null) nav();
     }
     private void selectExercise(long id) {
         exercise = id;

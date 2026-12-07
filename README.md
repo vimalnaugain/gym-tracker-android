@@ -4,8 +4,8 @@ A native Android workout log for Android 8.0 and later. Train offline, record se
 
 [Download the latest signed APK](https://github.com/vimalnaugain/gym-tracker-android/releases/latest)
 
-- **Workouts** starts a fresh session, resumes a draft, or repeats a saved workout.
-- **Log workout** lets you select multiple exercises, create your own, and reuse your previous sets.
+- **Daily log** opens on today. Add an exercise, enter kilograms and reps, then tap Log set to save immediately. Use the calendar to log another date.
+- **Workout details** lets you edit a saved workout or repeat it as a draft.
 - **Progress** shows the heaviest set per workout and the heaviest set on each training day.
 - **Settings** exports and restores local backups and checks GitHub Releases when you request an update.
 
